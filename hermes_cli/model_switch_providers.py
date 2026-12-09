@@ -419,6 +419,27 @@ def _live_or_curated_ids(slug: str, curated: dict, *fallback_keys: str, merge_mo
     return without_generation_models(model_ids)
 
 
+CATALOG_UNVERIFIED_STATUS = "catalog-unverified"
+_CATALOG_UNVERIFIED_ERROR = (
+    "Live model catalog could not be verified; the ids on hand are a curated fallback, "
+    "not this account's catalog. Sign in or refresh the provider credentials, then retry.")
+_CATALOG_UNVERIFIED_NOTE = (
+    "Live model catalog could not be verified \u2014 sign in or refresh credentials, then retry.")
+
+
+def _picker_catalog_unverified(slug: str) -> bool:
+    """True when *slug*'s picker ids came from a curated fallback catalog rather than the
+    account's verified live catalog (see
+    ``hermes_cli.models.provider_catalog_is_unverified_fallback``). Such a row must surface
+    an error state instead of the fallback ids: no fallback model list is ever presented as
+    a provider's catalog (owner rule, 2026-11-28)."""
+    try:
+        from hermes_cli.models import provider_catalog_is_unverified_fallback
+        return provider_catalog_is_unverified_fallback(slug)
+    except Exception:
+        return False
+
+
 def _first_curated(curated: dict, keys) -> list:
     """First non-empty curated list under *keys*; the last key's (possibly empty) value otherwise."""
     model_ids: list = []
@@ -758,12 +779,23 @@ class _PickerBuild:
 
     def add_builtin_row(
         self, slug: str, name: str, is_current: bool, model_ids: list, source: str, *, uncapped_ok: bool = True,
+        catalog_unverified: bool = False,
     ) -> None:
         row = {
             "slug": slug, "name": name, "is_current": is_current, "is_user_defined": False,
             "models": _cap_models(model_ids, self.max_models, slug if uncapped_ok else ""),
             "total_models": len(model_ids), "source": source}
-        if slug == "nous":
+        if catalog_unverified:
+            # The ids are a curated fallback, not the account's verified catalog: the row
+            # carries an explicit error state and NO model ids, so no surface can present
+            # the fallback list as this provider's models.
+            row["models"] = []
+            row["total_models"] = 0
+            row["models_status"] = CATALOG_UNVERIFIED_STATUS
+            row["models_source"] = "curated-fallback"
+            row["discovery_error"] = _CATALOG_UNVERIFIED_ERROR
+            row["models_note"] = _CATALOG_UNVERIFIED_NOTE
+        if slug == "nous" and not catalog_unverified:
             # Free-tier identity: one row "Nous · free tier" / nous/welcome, or no row when
             # nous.guest is off. Still marks the slug seen so a later lap cannot re-emit it.
             row = _free_tier_nous_row(row)
@@ -859,7 +891,8 @@ def _lap_builtin_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
         pinfo = get_provider_info(mdev_id)
         display_name = pconfig.name if pconfig and pconfig.name else (pinfo.name if pinfo else mdev_id)
         b.add_builtin_row(
-            hermes_id, display_name, b.current_provider in (hermes_id, mdev_id), model_ids, "built-in")
+            hermes_id, display_name, b.current_provider in (hermes_id, mdev_id), model_ids, "built-in",
+            catalog_unverified=not configured_models and _picker_catalog_unverified(hermes_id))
 
 
 def _overlay_has_creds(b: _PickerBuild, pid: str, hermes_slug: str, overlay) -> bool:
@@ -938,13 +971,21 @@ def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
         else:
             model_ids = _live_or_curated_ids(hermes_slug, b.curated, hermes_slug, pid,
                                              non_blocking=b.non_blocking_catalogs)
+        # Nous is exempt: its picker catalog is curated by design, never a fallback standing
+        # in for a failed live fetch. Every other branch funnelled through the disk-cached
+        # catalog, whose fallback flag is the unverified signal.
+        catalog_unverified = hermes_slug != "nous" and _picker_catalog_unverified(hermes_slug)
         # A providers.<overlay>.models block extends the row exactly as it does for built-in rows
         # (section 1); section 3 never emits it because this row owns the slug (#27989).
         configured = user_providers.get(hermes_slug) or user_providers.get(pid) if isinstance(user_providers, dict) else None
         if isinstance(configured, dict):
-            model_ids = list(dict.fromkeys([*_declared_model_ids(configured.get("models")), *model_ids]))
+            declared_models = _declared_model_ids(configured.get("models"))
+            if declared_models:
+                catalog_unverified = False
+            model_ids = list(dict.fromkeys([*declared_models, *model_ids]))
         b.add_builtin_row(
-            hermes_slug, get_label(hermes_slug), b.current_provider in (hermes_slug, pid), model_ids, "hermes")
+            hermes_slug, get_label(hermes_slug), b.current_provider in (hermes_slug, pid), model_ids, "hermes",
+            catalog_unverified=catalog_unverified)
         b.seen_slugs.add(pid.lower())
 
 
@@ -985,7 +1026,8 @@ def _lap_canonical_rows(b: _PickerBuild) -> None:
             model_ids = _live_or_curated_ids(cp.slug, b.curated, merge_models_dev=False,
                                              non_blocking=b.non_blocking_catalogs)
         b.add_builtin_row(
-            cp.slug, cp.label, cp.slug == b.current_provider, model_ids, "canonical", uncapped_ok=False)
+            cp.slug, cp.label, cp.slug == b.current_provider, model_ids, "canonical", uncapped_ok=False,
+            catalog_unverified=_picker_catalog_unverified(cp.slug))
 
 
 def _lap_user_provider_rows(b: _PickerBuild, user_providers: dict) -> None:
@@ -1333,10 +1375,12 @@ def _finalize_picker_rows(results: list, user_providers, current_model: str) -> 
 
     # A custom/uncurated model set via `/model <provider>/<name>` would be invisible in every
     # picker (main and MoA slot pickers read these rows); inject it at the front of the current
-    # provider's row.
+    # provider's row. Never into a catalog-unverified error row: its empty model list IS the
+    # error state, and injecting would resurrect a selectable id the catalog never verified.
     if current_model:
         for row in results:
-            if not row.get("is_current") or row.get("native_catalog_empty"):
+            if not row.get("is_current") or row.get("native_catalog_empty") \
+                    or row.get("models_status") == CATALOG_UNVERIFIED_STATUS:
                 continue
             models = row.get("models") or []
             if current_model not in models:
@@ -1424,7 +1468,9 @@ def list_picker_providers(
             p["total_models"] = len(live_ids)
 
         is_custom_endpoint = bool(p.get("is_user_defined")) and bool(p.get("api_url"))
-        if p.get("models") or is_custom_endpoint:
+        # A catalog-unverified error row carries no models by design; it survives the filter
+        # so the picker shows the error instead of the provider silently vanishing.
+        if p.get("models") or is_custom_endpoint or p.get("models_status") == CATALOG_UNVERIFIED_STATUS:
             filtered.append(p)
     from hermes_cli.models_validate import drop_unofferable_model_ids
 

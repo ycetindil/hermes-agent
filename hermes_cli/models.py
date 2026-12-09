@@ -2057,6 +2057,25 @@ def cached_provider_model_ids(
     return []
 
 
+def provider_catalog_is_unverified_fallback(provider: Optional[str]) -> bool:
+    """True when the disk-cached catalog for *provider* is a curated fallback placeholder.
+
+    :func:`cached_provider_model_ids` flags the cache row ``fallback`` whenever the ids it
+    served are a :class:`CuratedFallbackModels` result rather than the account's verified
+    live catalog (see :func:`_live_result_entry`). Picker rows built from such a catalog
+    must surface an error state instead of presenting the fallback ids as the provider's
+    models. The fingerprint must match the current credentials: a fallback row left by
+    another credential set says nothing about this one.
+    """
+    normalized = _normalized_cache_slug(provider)
+    if not normalized:
+        return False
+    entry = _load_provider_models_cache().get(normalized)
+    if not isinstance(entry, dict) or not entry.get("fallback"):
+        return False
+    return entry.get("fp") == _credential_fingerprint(normalized)
+
+
 def clear_provider_models_cache(provider: Optional[str] = None) -> None:
     """Drop one provider's cache entry, or wipe the whole cache (``provider=None``). Used by
     ``/model --refresh`` and ``hermes model --refresh``."""
